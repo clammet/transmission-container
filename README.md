@@ -16,7 +16,7 @@ docker run -d --name transmission \
 
 Open <http://localhost:9091/transmission/web/>. The example publishes the web UI on the host loopback address. Set a narrower RPC allowlist and enable Transmission RPC authentication before exposing the UI to other machines. For bind mounts, make the config and download directories writable by UID and GID `1000`.
 
-GHCR initially creates packages with private visibility. Authenticate Docker to GHCR for private pulls. A package administrator can enable anonymous pulls in the [package settings](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
+The [public GHCR package](https://github.com/clammet/transmission-container/pkgs/container/transmission-container) lists the available version tags.
 
 ## Automatic builds
 
