@@ -1,0 +1,133 @@
+name: Build Transmission image
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the release is already published
+        type: boolean
+        default: false
+
+concurrency:
+  group: publish-transmission
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Find the latest stable Transmission release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh api repos/transmission/transmission/releases/latest)
+          tag=$(jq -er '.tag_name' <<< "$release")
+          version=${tag#v}
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Unexpected Transmission release tag: %s\n' "$tag" >&2
+            exit 1
+          fi
+
+          archive="transmission-$version.tar.xz"
+          if ! checksum=$(jq -er --arg archive "$archive" '
+            .assets[] | select(.name == $archive) | .digest | strings
+            | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")
+          ' <<< "$release"); then
+            printf 'No SHA-256 checksum for %s in upstream release %s\n' "$archive" "$tag" >&2
+            exit 1
+          fi
+
+          {
+            printf 'IMAGE=ghcr.io/%s\n' "${GITHUB_REPOSITORY,,}"
+            printf 'VERSION=%s\n' "$version"
+            printf 'TRANSMISSION_TAG=%s\n' "$tag"
+            printf 'TRANSMISSION_SHA256=%s\n' "$checksum"
+          } >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Check whether the release is already published
+        id: registry
+        if: github.event_name != 'push' && !inputs.force
+        run: |
+          manifest_digest() {
+            local ref=$1 result
+            if result=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>&1); then
+              printf '%s\n' "$result"
+            elif [[ "$result" != *"$ref: not found" && "$result" != *"manifest unknown"* ]]; then
+              printf '%s\n' "$result" >&2
+              return 1
+            fi
+          }
+
+          version_digest=$(manifest_digest "$IMAGE:$VERSION")
+          latest_digest=$(manifest_digest "$IMAGE:latest")
+          if [[ -n "$version_digest" && "$version_digest" == "$latest_digest" ]]; then
+            printf 'Transmission %s is already published at %s\n' "$VERSION" "$latest_digest"
+            printf 'up_to_date=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the Dockerfile
+        if: steps.registry.outputs.up_to_date != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the ARM64 image
+        if: steps.registry.outputs.up_to_date != 'true'
+        run: |
+          docker build --pull --platform linux/arm64 \
+            --build-arg "TRANSMISSION_TAG=$TRANSMISSION_TAG" \
+            --build-arg "TRANSMISSION_SHA256=$TRANSMISSION_SHA256" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.url=https://github.com/transmission/transmission/releases/tag/$TRANSMISSION_TAG" \
+            --tag "$IMAGE:$VERSION" .
+
+      - name: Smoke test the daemon and web UI
+        if: steps.registry.outputs.up_to_date != 'true'
+        run: |
+          image="$IMAGE:$VERSION"
+          [[ "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" == linux/arm64 ]]
+          daemon_version=$(docker run --rm "$image" --version 2>&1)
+          printf '%s\n' "$daemon_version"
+          read -r program version _ <<< "$daemon_version"
+          [[ "$program" == transmission-daemon && "$version" == "$VERSION" ]]
+
+          container=$(docker run -d -p 127.0.0.1::9091 "$image" --download-dir /downloads --allowed '*')
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          address=$(docker port "$container" 9091/tcp)
+          if ! curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            --retry-delay 1 --max-time 5 "http://$address/transmission/web/transmission-app.js" --output /dev/null; then
+            docker logs "$container"
+            exit 1
+          fi
+
+      - name: Publish the version and latest tags
+        if: steps.registry.outputs.up_to_date != 'true'
+        run: |
+          docker push "$IMAGE:$VERSION"
+          docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
